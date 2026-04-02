@@ -1,0 +1,408 @@
+MODULE GENERIC(SYSMODULE)
+    !*****************************************************
+    !Module Name: GENERIC
+    !Version:     1.3
+    !Description: - generic routines and procedures
+    !Date:        - 20.01.2021
+    !Author:      - Lars Forstmann/ Siddharth Chithadka
+    !*****************************************************
+
+    !Positionsbezeichnungen
+    !AB: Autobahn
+    !VP: Vorposition
+    !DP: Drehposition
+    !GP: Greifposition
+    !AP: Ablageposition
+    !EP: Endposition
+
+
+
+    !PROFINET KONFIGURATION zu SPS:
+    !SIO Konfigurationsdatei aus Generic Ordner von Sharepoint laden
+    !
+    ! Digitale Ausgänge:
+    ! do_motors_on          DeviceMap: 0            -->         SystemOutput: Motors On
+    ! do_pp_set             DeviceMap: 1            -->         SystemOutput: PP Set
+    ! do_auto_on            DeviceMap: 2            -->         SystemOutput: Auto On
+    ! do_task_executing     DeviceMap: 3            -->         SystemOutput: Task Executing
+    ! do_execution_error    DeviceMap: 4            -->         SystemOutput: Execution Error
+    ! do_error              DeviceMap: 5            
+
+
+    ! 
+    !Gruppenausgänge:
+    !go_state              DeviceMap: 8-15     0=idle; 1=busy; 2=done; 3=error; 4=rejected
+    !go_errnum             DeviceMap: 16-31
+    !go_job_id             DeviceMap: 32-39 
+    !go_module_id          DeviceMap: 40-47
+    !go_format_id          DeviceMap: 48-55
+    !go_pos_id             DeviceMap: 56-63
+
+    ! add special id´s manually
+    !Digitale Eingänge
+
+    ! di_motors_on          DeviceMap: 0           -->          SystemInput: MotorsOn
+    ! di_pp_to_main         DeviceMap: 1           -->          SystemInput: PP to Main
+    ! di_start              DeviceMap: 2           -->          SystemInput: Start
+    ! di_stop               DeviceMap: 3           -->          SystemInput: Stop
+    ! di_reset_after_es     DeviceMap: 4           -->          SystemInput: Reset after EMG Stop       
+    ! di_execute            DeviceMap: 5
+    ! di_rejected_plc       DeviceMap: 6
+
+    !Gruppeneingänge
+    ! gi_job_id             DeviceMap: 16-23     
+    ! gi_module_id          DeviceMap: 24-31
+    ! gi_format_id          DeviceMap: 32-39
+    ! gi_pos_id             DeviceMap: 40-47
+
+    !ERRNO Definition(zwichen 1 bis 90)
+    ! 1     -       err_undefined_pos               -       Roboter befindet sich in einer undefinierten Position           -   Manuell in sichere Position bewegen, ggf. Worldzones überprüfen
+    ! 2     -       err_no_robt_autobahn_found      -       Keine Autobahnposition im Modul gefunden                        -   Roboterprogramm überprüfen
+    ! 3     -       err_no_racknumber_undef         -       Rackposition nicht vorhanden                                    -   gi_rackpos_id überprüfen
+    ! 4     -       err_wrong_job                   -       Falsche Parameter von SPS erhalten, Befehl nicht vorhanden      -   Parameter überprüfen, SPS seitig
+    ! 41    -       err_greifer_belegt              -       Der Roboter Greifer ist belegt                                  -   Bitte Programmablauf überprüfen/ Service rufen
+    ! 42    -       err_rack_belegt                 -       Der Rackplatz ist belegt                                        -   Bitte Programmablauf überprüfen/ Service rufen
+    ! 43    -       err_ablauf                      -       Die Reihenfolge der Bearbeitung ist nicht korrekt               -   Bitte Programmablauf überprüfen/ Service rufen
+    ! 44    -       err_ofen_belegt                 -       Der Ofenplatz ist belegt                                        -   Bitte Programmablauf überprüfen/ Service rufen
+
+    CONST num idle:=0;
+    CONST num busy:=1;
+    CONST num ok:=2;
+    CONST num err:=3;
+    CONST num rejected:=4;
+
+    PERS bool ErrorFlag:=FALSE;
+    PERS string ErrorDescription:="No Error";
+
+    PERS speeddata vfast:=[750,200,200,200];
+    PERS speeddata vmedium:=[500,100,100,100];
+    PERS speeddata vslow:=[300,100,100,100];
+
+    CONST errnum err_wrong_job:=10;
+    CONST errnum err_wrong_module:=20;
+    CONST errnum err_wrong_format:=30;
+    CONST errnum err_init:=31;
+    CONST errnum err_undefined_pos:=40;
+    CONST errnum err_homepos_fault:=42;
+    CONST errnum err_ablauf:=43;
+    CONST errnum UndefinedError:=44;
+
+    !Weltzonen Formdaten anlegen, shapedata, in dieser datei wird die Form der Weltzone gespeichert, wird beschrieben durch Befehl WZBoxDef und benötigt zwei Pos Variablen
+
+    LOCAL VAR shapedata sh_homezone;
+    LOCAL VAR shapedata sh_input;
+    LOCAL VAR shapedata sh_mtp1;
+    LOCAL VAR shapedata sh_mtp2;
+    LOCAL VAR shapedata sh_clean;
+    LOCAL VAR shapedata sh_filter;
+
+    !Beim Initialisieren des Roboters werden die Weltzonen definiert durch: 1. shapedata, 2. Ausgangssignal, welches getriggert werden soll (wird beschrieben durch Befehl WZDOSet)
+
+    PROC Init_robot()
+
+        !acceleration
+        AccSet 50,50;
+        !configuration detection linear
+        ConfL\Off;
+        !try to move over the sigularity point between axis 4 and 6
+        SingArea\Off;
+        !Sensitivity
+        MotionSup\On\TuneValue:=50;
+        SetDO do_error,0;
+        IF go_error_no>0 THEN
+            SETGO go_error_no,0;
+            StartMove;
+        ENDIF
+        EnableWorldZones;
+        ErrorFlag:=FALSE;
+        ErrorDescription:="No Error";
+    ERROR
+        ErrorDescription:="Fehler beim Initialisieren";
+        SendErrorState err_init;
+    ENDPROC
+
+
+
+    PROC SendErrorState(num ERRNO)
+        VAR String temp;
+        SetDO do_error,1;
+        SetGo go_error_no,ERRNO;
+        set_state err;
+        ErrorFlag:=TRUE;
+        init:=FALSE;
+        Stop;
+        !        temp:=NumToStr(ErrorNo,1);
+        ! just to log in flexpendant
+        !ErrWrite \W ,"Error Value : ",temp;
+        !ErrLog 4800\I,"Parameter","JobID"+NumToStr(GInput(gi_job_id),0),"ModuleID"+NumtoStr(GInput(gi_module_id),0),"ToolID"+NumToStr(GInput(gi_format_id),0),"PosID"+NumToStr(GInput(gi_pos_id),0);
+    ENDPROC
+
+    !*****************************************************
+    !Procedure Name: pre_command
+    !Version:     1.1
+    !Description: - prepare for start mission from PLC
+    !Date:        - 27.07.2020
+    !Author:      - Lars Forstmann
+    !*****************************************************
+    PROC pre_command()
+
+        SetDO do_error,0;
+        SETGO go_error_no,0;
+        set_state ok;
+        WaitDI di_execute,1;
+        set_go_running_job_id;
+        set_state busy;
+        waitDI di_execute,0;
+
+    ERROR
+        SendErrorState err_init;
+        !Log the input parameters from the PLC
+        !ErrLog 4800\I,"Parameter","JobID"+NumToStr(GInput(gi_job_id),0),"ModuleID"+NumtoStr(GInput(gi_module_id),0),"ToolID"+NumToStr(GInput(gi_tool_id),0),"PosID"+NumToStr(GInput(gi_pos_id),0);
+    ENDPROC
+
+
+
+
+
+    !*****************************************************
+    !Function Name: GetRackPosition
+    !Version:     1.2
+    !Description: Returns the indexed RackPosition as robtarget
+    !Usage:		  robt_X1, robt_X2, robt_Y1 have to teached in the same workobject. The returned RackPosition is relative to that workobjet. 
+    !Date:        15.05.2020
+    !Author:      Jan Scheibe / Siddharth Dayananda Chithadka
+    !*****************************************************
+    FUNC robtarget GetRackPosition(num TargetIndex,num RackXCount,num RackYCount,robtarget robt_X1,robtarget robt_X2,robtarget robt_Y1)
+
+        !eindimensionale (einreihige) Racks laufen immer entlang der X-Achse. robt_Y1 kann dann beliebig gesetzt werden
+        VAR robtarget targetPos;
+        VAR num targetIdxInADir;
+        !ZeilenPosition
+        VAR num targetIdxInBDir;
+        !ReihenPosition
+        VAR num StepDistanceInADir;
+        VAR num StepDistanceInBDir;
+        VAR pose RackOrigin_RackTarget;
+        VAR pose RobotOrigin_RackTarget;
+        VAR pose RobotOrigin_RackOrigin;
+        VAR string ErrorMsg;
+        targetPos:=robt_X1;
+        !Übernehme Orientierung, Achskonfiguration und werte der externen Achsen für alle Punkte von robt_X1
+
+        IF TargetIndex<=0 THEN
+            ErrorMsg:="Die angeforderte Racknummer "+NumToStr(TargetIndex,0)+" ist kleiner als 1";
+            ErrLog 4800,ErrorMsg,"","","","";
+            TPWrite ErrorMsg;
+            Stop;
+        ELSEIF TargetIndex>RackXCount*RackYCount THEN
+            ErrorMsg:="Die angeforderte Racknummer "+NumToStr(TargetIndex,0)+" ist größer als "+NumToStr(RackXCount*RackYCount,0);
+            ErrLog 4800,ErrorMsg,"","","","";
+            TPWrite ErrorMsg;
+            Stop;
+        ENDIF
+
+        IF RackYCount<=1 THEN
+            robt_Y1:=[[0,0,0],[1,0,0,0],[0,0,0,0],[9E9,9E9,9E9,9E9,9E9,9E9]];
+            RobotOrigin_RackOrigin:=DefFrame(robt_X1,robt_X2,robt_Y1\Origin:=1);
+            StepDistanceInADir:=Pow((Pow((robt_X2.trans.x-robt_X1.trans.x),2)+Pow((robt_X2.trans.y-robt_X1.trans.y),2)+Pow((robt_X2.trans.z-robt_X1.trans.z),2)),0.5)/(RackXCount-1);
+
+            targetIdxInADir:=((TargetIndex-1) MOD RackXCount)+1;
+            !Zeilenposition (X)
+
+            RackOrigin_RackTarget:=[[(targetIdxInADir-1)*StepDistanceInADir,0,0],[1,0,0,0]];
+
+            RobotOrigin_RackTarget:=PoseMult(RobotOrigin_RackOrigin,RackOrigin_RackTarget);
+
+            ! Externe Achse A mit einberechnen. 
+            targetPos.extax.eax_a:=targetPos.extax.eax_a+(robt_X2.extax.eax_a-robt_X1.extax.eax_a)/(RackXCount-1)*(targetIdxInADir-1);
+        ELSE
+            !Bei 2-dimensionalem Rack
+            !Zähle zunächst in Zeile X, dann in Reihe Y
+            RobotOrigin_RackOrigin:=DefFrame(robt_X1,robt_X2,robt_Y1\Origin:=1);
+
+            StepDistanceInADir:=Pow((Pow((robt_X2.trans.x-robt_X1.trans.x),2)+Pow((robt_X2.trans.y-robt_X1.trans.y),2)+Pow((robt_X2.trans.z-robt_X1.trans.z),2)),0.5)/(RackXCount-1);
+            StepDistanceInBDir:=Pow((Pow((robt_Y1.trans.x-robt_X1.trans.x),2)+Pow((robt_Y1.trans.y-robt_X1.trans.y),2)+Pow((robt_Y1.trans.z-robt_X1.trans.z),2)),0.5)/(RackYCount-1);
+
+            targetIdxInADir:=((TargetIndex-1) MOD RackXCount)+1;
+            !Zeilenposition (X)
+            targetIdxInBDir:=((TargetIndex-1) DIV RackXCount)+1;
+            !Reihenposition (Y)
+
+            RackOrigin_RackTarget:=[[(targetIdxInADir-1)*StepDistanceInADir,(targetIdxInBDir-1)*StepDistanceInBDir,0],[1,0,0,0]];
+
+            RobotOrigin_RackTarget:=PoseMult(RobotOrigin_RackOrigin,RackOrigin_RackTarget);
+
+            ! Externe Achse A mit einberechnen. 
+            targetPos.extax.eax_a:=targetPos.extax.eax_a+(robt_X2.extax.eax_a-robt_X1.extax.eax_a)/(RackXCount-1)*(targetIdxInADir-1);
+        ENDIF
+
+        targetPos.trans:=RobotOrigin_RackTarget.trans;
+
+        RETURN targetPos;
+
+    ERROR
+        TPWrite "Undefined Error in GetRackPosition";
+        Stop;
+    ENDFUNC
+
+
+    !*****************************************************
+    !Function Name: set_state 
+    !Version:     1.0
+    !Description: - sends state to plc
+    !Date:        - 21.07.2020
+    !Author:      - Lars Forstmann
+    !*****************************************************
+
+    PROC set_state(num state)
+        WaitRob\InPos;
+        SetGO go_state,state;
+    ERROR
+        SendErrorState UndefinedError;
+    ENDPROC
+
+
+
+    !    !*****************************************************
+    !    !Function Name: return_paramater 
+    !    !Version:     1.0
+    !    !Description: - returns parameter for running job back to plc
+    !    !Date:        - 20.01.2021
+    !    !Author:      - Lars Forstmann/ Siddharth Chithadka
+    !    !*****************************************************
+
+    PROC set_go_running_job_id()
+        SetGO go_job_id,gi_job;
+        SetGo go_module_id,gi_module;
+        SetGO go_format,gi_format;
+        SetGO go_target,gi_target;
+    ERROR
+        SendErrorState UndefinedError;
+    ENDPROC
+
+    !    !*****************************************************
+    !    !Function Name: return_target 
+    !    !Version:     1.0
+    !    !Description: - returns target position for 96 format mtp
+    !    !Date:        - 15.07.2021
+    !    !Author:      - Siddharth Chithadka
+    !    !*****************************************************
+    FUNC robtarget mtp96(robtarget startpoint,num target )
+        VAR robtarget pstart;
+        VAR robtarget ptarget;
+        VAR num x;
+        VAR num y;
+        VAR num set;
+        VAR num offset:=9.0;
+        pstart:=startpoint;
+        set:=target DIV 4;
+        IF (set=0 OR target=4) THEN
+            !!As its in set 0 the target ranges from 1 to 4
+            !!! movement within the set to be calculated 
+            IF target=1 THEN
+                x:=0;
+                y:=0;
+            ELSEIF target=2 THEN
+                x:=-offset*1;
+                y:=0;
+            ELSEIF target=3 THEN
+                x:=0;
+                y:=-offset*1;
+            ELSEIF target=4 THEN
+                x:=-offset*1;
+                y:=-offset*1;
+            ENDIF
+
+        ELSEIF (set=1 OR target=8) THEN
+            !! change the start point in y direction
+            pstart.trans.y:=pstart.trans.y+(-offset*4);
+            IF target=5 THEN
+                x:=0;
+                y:=0;
+            ELSEIF target=6 THEN
+                x:=-offset*1;
+                y:=0;
+            ELSEIF target=7 THEN
+                x:=0;
+                y:=-offset*1;
+            ELSEIF target=8 THEN
+                x:=-offset*1;
+                y:=-offset*1;
+            ENDIF
+
+        ELSEIF (set=2 OR target=12) THEN
+            !! change the start point in y direction
+            pstart.trans.y:=pstart.trans.y+(-offset*8);
+            IF target=9 THEN
+                x:=0;
+                y:=0;
+            ELSEIF target=10 THEN
+                x:=-offset*1;
+                y:=0;
+            ELSEIF target=11 THEN
+                x:=0;
+                y:=-offset*1;
+            ELSEIF target=12 THEN
+                x:=-offset*1;
+                y:=-offset*1;
+            ENDIF
+        ELSEIF (set=3 OR target=16) THEN
+            !change the start point in x direction
+            pstart.trans.x:=pstart.trans.x+(-offset*4);
+            IF target=13 THEN
+                x:=0;
+                y:=0;
+            ELSEIF target=14 THEN
+                x:=-offset*1;
+                y:=0;
+            ELSEIF target=15 THEN
+                x:=0;
+                y:=-offset*1;
+            ELSEIF target=16 THEN
+                x:=-offset*1;
+                y:=-offset*1;
+            ENDIF
+
+        ELSEIF set=4 OR target=20 THEN
+            !adjust the start point in x and in y direction
+            pstart.trans.x:=pstart.trans.x+(-offset*4);
+            pstart.trans.y:=pstart.trans.y+(-offset*4);
+            IF target=17 THEN
+                x:=0;
+                y:=0;
+            ELSEIF target=18 THEN
+                x:=-offset*1;
+                y:=0;
+            ELSEIF target=19 THEN
+                x:=0;
+                y:=-offset*1;
+            ELSEIF target=20 THEN
+                x:=-offset*1;
+                y:=-offset*1;
+            ENDIF
+
+        ELSEIF (set=5 OR target=24) THEN
+            !adjust the start point in x and in y direction
+            pstart.trans.x:=pstart.trans.x+(-offset*4);
+            pstart.trans.y:=pstart.trans.y+(-offset*8);
+            IF target=21 THEN
+                x:=0;
+                y:=0;
+            ELSEIF target=22 THEN
+                x:=-offset*1;
+                y:=0;
+            ELSEIF target=23 THEN
+                x:=0;
+                y:=-offset*1;
+            ELSEIF target=24 THEN
+                x:=-offset*1;
+                y:=-offset*1;
+            ENDIF
+        ENDIF
+        pstart.trans.x:=pstart.trans.x+x;
+        pstart.trans.y:=pstart.trans.y+y;
+        ptarget:=pstart;
+        RETURN ptarget;
+    ENDFUNC
+
+ENDMODULE
